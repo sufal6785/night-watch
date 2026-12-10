@@ -271,6 +271,9 @@ class SessionManager:
         if ev_type == "SESSION_END":
             session.ended = True
             return 200, dict(PLAIN_ACK)
+        if ev_type == "ANALYST_VERDICT":
+            session.ledger.apply_analyst_verdict(event)
+            return 200, dict(PLAIN_ACK)
         if ev_type not in MONEY_TYPES:
             return 200, dict(PLAIN_ACK)
         return 200, session.ledger.process_money_event(event)

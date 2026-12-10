@@ -185,3 +185,23 @@ class Ledger:
                 f"({','.join(reason_codes)}); balance_after={bal}."
             ),
         }
+
+    def apply_analyst_verdict(self, event: dict[str, Any]) -> None:
+        """Apply ANALYST_VERDICT side effects to holds and confirmed_fraud_payees."""
+        ref_seq: int = event["ref_seq"]
+        verdict: str = event["verdict"]
+
+        if verdict == "FRAUD" and ref_seq in self.processed_transfers:
+            self.confirmed_fraud_payees.add(self.processed_transfers[ref_seq])
+
+        hold = self.holds.get(ref_seq)
+        if hold is None or hold.status != "OPEN":
+            return
+
+        if verdict == "FRAUD":
+            self.balances[hold.account_id] += hold.amount
+            hold.status = "RELEASED"
+        elif verdict == "LEGIT":
+            hold.status = "CAPTURED"
+            if hold.internal_counterparty_id is not None:
+                self.balances[hold.internal_counterparty_id] += hold.amount

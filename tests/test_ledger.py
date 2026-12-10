@@ -233,3 +233,109 @@ def test_hold_capacity_per_hour_and_internal_credit() -> None:
     assert r3["balance_after"] == 5500
     assert ledger.available_balance("A-2") == 2500
 
+
+def test_analyst_verdict_release_capture_and_confirmed_fraud() -> None:
+    ledger = Ledger(
+        balances={"A-1": 10000, "A-2": 0},
+        hold_capacity_per_hour=1,
+    )
+
+    def hold_rule(_ev: dict) -> RuleEvalResult:
+        return RuleEvalResult(
+            decision="HOLD",
+            reason_codes=["ACCOUNT_TAKEOVER"],
+            matched_rules=["R-1"],
+            freeze=False,
+            facts={},
+        )
+
+    # seq 2: HELD internal transfer of 3000 -> A-1=7000, A-2=0
+    ledger.process_money_event(
+        _internal_transfer(2, "2026-12-10T22:10:00+06:00", 3000), hold_rule
+    )
+    assert ledger.available_balance("A-1") == 7000
+    assert ledger.available_balance("A-2") == 0
+
+    # LEGIT verdict on seq 2 -> captured, A-2 credited 3000, A-1 stays 7000
+    ledger.apply_analyst_verdict({"ref_seq": 2, "verdict": "LEGIT"})
+    assert ledger.available_balance("A-1") == 7000
+    assert ledger.available_balance("A-2") == 3000
+    assert "A-2" not in ledger.confirmed_fraud_payees
+
+    # Repeated FRAUD verdict on already-captured seq 2 -> no money effect, BUT marks A-2 as confirmed fraud
+    ledger.apply_analyst_verdict({"ref_seq": 2, "verdict": "FRAUD"})
+    assert ledger.available_balance("A-1") == 7000
+    assert ledger.available_balance("A-2") == 3000
+    assert "A-2" in ledger.confirmed_fraud_payees
+
+    # Capacity in hour 22 was NOT restored after resolving hold!
+    r3 = ledger.process_money_event(
+        _internal_transfer(3, "2026-12-10T22:20:00+06:00", 1000), hold_rule
+    )
+    assert r3["decision"] == "APPROVE"
+    assert r3["reason_codes"] == ["HOLD_CAPACITY_EXCEEDED"]
+
+    # seq 4 in hour 23: HELD transfer of 2000 to X-99 -> A-1=4000
+    ext_tx = {
+        "session_id": "S-LED",
+        "seq": 4,
+        "type": "TRANSFER",
+        "ts": "2026-12-10T23:05:00+06:00",
+        "received_at": "2026-12-10T23:05:01+06:00",
+        "customer": _customer(),
+        "account_id": "A-1",
+        "amount": 2000,
+        "rail": "NPSB",
+        "device_id": "D-1",
+        "geo": "Dhaka",
+        "counterparty": {
+            "account_id": "X-99",
+            "bank": "DBBL",
+            "name": "Mule",
+            "first_seen": None,
+        },
+    }
+    ledger.process_money_event(ext_tx, hold_rule)
+    assert ledger.available_balance("A-1") == 4000
+
+    # FRAUD verdict releases 2000 back to A-1 and flags X-99
+    ledger.apply_analyst_verdict({"ref_seq": 4, "verdict": "FRAUD"})
+    assert ledger.available_balance("A-1") == 6000
+    assert "X-99" in ledger.confirmed_fraud_payees
+
+    # Repeated FRAUD verdict changes nothing
+    ledger.apply_analyst_verdict({"ref_seq": 4, "verdict": "FRAUD"})
+    assert ledger.available_balance("A-1") == 6000
+
+    # Verdict on future/non-existent/non-HOLD seq has no effect
+    ledger.apply_analyst_verdict({"ref_seq": 99, "verdict": "FRAUD"})
+    ledger.apply_analyst_verdict({"ref_seq": 3, "verdict": "FRAUD"})
+    assert ledger.available_balance("A-1") == 6000
+
+
+@pytest.mark.anyio
+async def test_analyst_verdict_via_http() -> None:
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        await client.post("/decide", json=_session_start(balance=5000))
+        r = await client.post(
+            "/decide",
+            json={
+                "session_id": "S-LED",
+                "seq": 2,
+                "type": "ANALYST_VERDICT",
+                "ts": "2026-12-10T22:01:00+06:00",
+                "received_at": "2026-12-10T22:01:01+06:00",
+                "ref_seq": 1,
+                "verdict": "FRAUD",
+            },
+        )
+        assert r.status_code == 200
+        assert r.json() == {
+            "decision": "ACK",
+            "reason_codes": ["NONE"],
+            "matched_rules": [],
+            "actions": [],
+        }
+
+
