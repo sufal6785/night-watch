@@ -7,6 +7,7 @@ import json
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
+from app.ledger import Ledger
 from app.validation import MONEY_TYPES, validate_session_and_accounts
 
 PLAIN_ACK: dict[str, Any] = {
@@ -42,6 +43,7 @@ class SessionState:
     session_id: str
     config: dict[str, Any]
     known_accounts: set[str]
+    ledger: Ledger
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     history: list[dict[str, Any]] = field(default_factory=list)
     ended: bool = False
@@ -103,6 +105,7 @@ class SessionManager:
                 session_id=session_id,
                 config=cfg,
                 known_accounts=accounts,
+                ledger=Ledger.from_config(cfg),
             )
             self._sessions[session_id] = session
         return session
@@ -270,7 +273,7 @@ class SessionManager:
             return 200, dict(PLAIN_ACK)
         if ev_type not in MONEY_TYPES:
             return 200, dict(PLAIN_ACK)
-        return 200, dict(PLAIN_ACK)
+        return 200, session.ledger.process_money_event(event)
 
 
 session_manager = SessionManager()

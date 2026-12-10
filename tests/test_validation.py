@@ -209,10 +209,13 @@ async def test_invalid_field_cases() -> None:
 
 @pytest.mark.anyio
 async def test_valid_events_with_extra_fields_and_optional_memo() -> None:
-    for ev in (_session_start(), _transfer()):
-        resp = await _post_raw(json.dumps(ev))
-        assert resp.status_code == 200
-        assert resp.json()["decision"] == "ACK"
+    r_start = await _post_raw(json.dumps(_session_start()))
+    assert r_start.status_code == 200
+    assert r_start.json()["decision"] == "ACK"
+
+    r_tr = await _post_raw(json.dumps(_transfer()))
+    assert r_tr.status_code == 200
+    assert r_tr.json()["decision"] == "APPROVE"
 
     ev_null_memo = copy.deepcopy(_transfer())
     ev_null_memo["seq"] = 3

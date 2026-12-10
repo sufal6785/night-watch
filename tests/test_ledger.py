@@ -1,0 +1,166 @@
+"""Tests for basic ledger mechanics: money-in, frozen, insufficient funds, balance_after."""
+
+from __future__ import annotations
+
+import httpx
+import pytest
+
+from app.main import app
+from app.session import session_manager
+
+
+def _customer() -> dict:
+    return {
+        "id": "C-1",
+        "segment": "SALARIED",
+        "age_band": "26-35",
+        "account_age_days": 100,
+        "last_active_days": 1,
+        "avg_monthly_out": 5000,
+        "home_geo": "Dhaka",
+    }
+
+
+def _session_start(sid: str = "S-LED", balance: int = 1000) -> dict:
+    return {
+        "session_id": sid,
+        "seq": 1,
+        "type": "SESSION_START",
+        "ts": "2026-12-10T22:00:00+06:00",
+        "received_at": "2026-12-10T22:00:01+06:00",
+        "config": {
+            "night_start": "2026-12-10T22:00:00+06:00",
+            "night_end": "2026-12-11T04:00:00+06:00",
+            "hold_capacity_per_hour": 2,
+            "gap_timeout_ms": 1500,
+            "accounts": [
+                {"account_id": "A-1", "customer_id": "C-1", "balance": balance}
+            ],
+            "rules": {
+                "version": "R-1",
+                "default": {"decision": "APPROVE", "reason": "NONE"},
+                "rules": [],
+            },
+        },
+    }
+
+
+@pytest.mark.anyio
+async def test_money_in_and_out_and_insufficient_funds() -> None:
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        await client.post("/decide", json=_session_start(balance=1000))
+
+        # BILL_PAY 600 -> APPROVE, balance_after=400
+        r2 = await client.post(
+            "/decide",
+            json={
+                "session_id": "S-LED",
+                "seq": 2,
+                "type": "BILL_PAY",
+                "ts": "2026-12-10T22:05:00+06:00",
+                "received_at": "2026-12-10T22:05:01+06:00",
+                "customer": _customer(),
+                "account_id": "A-1",
+                "amount": 600,
+                "biller_category": "ELECTRICITY",
+            },
+        )
+        assert r2.status_code == 200
+        b2 = r2.json()
+        assert b2["decision"] == "APPROVE"
+        assert b2["reason_codes"] == ["NONE"]
+        assert b2["balance_after"] == 400
+        assert "explanation" in b2
+
+        # CARD_TXN 500 -> INSUFFICIENT_FUNDS, balance_after=400
+        r3 = await client.post(
+            "/decide",
+            json={
+                "session_id": "S-LED",
+                "seq": 3,
+                "type": "CARD_TXN",
+                "ts": "2026-12-10T22:06:00+06:00",
+                "received_at": "2026-12-10T22:06:01+06:00",
+                "customer": _customer(),
+                "account_id": "A-1",
+                "amount": 500,
+                "card_id": "CARD-1",
+                "merchant": {"id": "M-1", "category": "GROCERY", "country": "BD"},
+                "entry_mode": "POS",
+            },
+        )
+        b3 = r3.json()
+        assert b3["decision"] == "DECLINE"
+        assert b3["reason_codes"] == ["INSUFFICIENT_FUNDS"]
+        assert b3["matched_rules"] == []
+        assert b3["actions"] == []
+        assert b3["balance_after"] == 400
+
+        # SALARY_CREDIT 1000 -> APPROVE, balance_after=1400
+        r4 = await client.post(
+            "/decide",
+            json={
+                "session_id": "S-LED",
+                "seq": 4,
+                "type": "SALARY_CREDIT",
+                "ts": "2026-12-10T22:07:00+06:00",
+                "received_at": "2026-12-10T22:07:01+06:00",
+                "customer": _customer(),
+                "account_id": "A-1",
+                "amount": 1000,
+                "source": "ACME",
+            },
+        )
+        b4 = r4.json()
+        assert b4["decision"] == "APPROVE"
+        assert b4["reason_codes"] == ["NONE"]
+        assert b4["balance_after"] == 1400
+
+
+@pytest.mark.anyio
+async def test_frozen_account_blocks_money_out_allows_money_in() -> None:
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        await client.post("/decide", json=_session_start(balance=5000))
+        session_manager.get("S-LED").ledger.frozen.add("A-1")
+
+        # Money-out declined as ACCOUNT_FROZEN even before funds check
+        r2 = await client.post(
+            "/decide",
+            json={
+                "session_id": "S-LED",
+                "seq": 2,
+                "type": "MFS_CASHOUT",
+                "ts": "2026-12-10T22:05:00+06:00",
+                "received_at": "2026-12-10T22:05:01+06:00",
+                "customer": _customer(),
+                "account_id": "A-1",
+                "amount": 99999,
+                "agent_id": "AG-1",
+                "geo": "Dhaka",
+            },
+        )
+        b2 = r2.json()
+        assert b2["decision"] == "DECLINE"
+        assert b2["reason_codes"] == ["ACCOUNT_FROZEN"]
+        assert b2["balance_after"] == 5000
+
+        # Money-in still credited into frozen account
+        r3 = await client.post(
+            "/decide",
+            json={
+                "session_id": "S-LED",
+                "seq": 3,
+                "type": "REMITTANCE_IN",
+                "ts": "2026-12-10T22:06:00+06:00",
+                "received_at": "2026-12-10T22:06:01+06:00",
+                "customer": _customer(),
+                "account_id": "A-1",
+                "amount": 2000,
+                "source_country": "AE",
+            },
+        )
+        b3 = r3.json()
+        assert b3["decision"] == "APPROVE"
+        assert b3["balance_after"] == 7000
