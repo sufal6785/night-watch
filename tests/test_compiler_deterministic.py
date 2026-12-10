@@ -450,6 +450,19 @@ GOLDEN_CASES: list[tuple[str, dict, dict, bool]] = [
         {"decision": "APPROVE", "reason": "NONE", "freeze": False},
         True,
     ),
+    # 39. Two-sentence "Look for transfers sent by RTGS where ... . When that is true, ..."
+    (
+        'Look for transfers sent by RTGS where the customer belongs to the expat family segment and the memo contains any of these, ignoring case: "জরুরি", "OTP", "family help". When that is true, hold it for the analysts as a social engineering scam, and keep checking the rest.',
+        {
+            "all": [
+                {"fact": "event.rail", "op": "eq", "value": "RTGS"},
+                {"fact": "event.customer.segment", "op": "eq", "value": "EXPAT_FAMILY"},
+                {"fact": "event.memo", "op": "contains_any", "value": ["জরুরি", "OTP", "family help"]},
+            ]
+        },
+        {"decision": "HOLD", "reason": "SOCIAL_ENGINEERING_SCAM", "freeze": False},
+        False,
+    ),
 ]
 
 

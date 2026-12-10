@@ -277,6 +277,36 @@ def _split_condition_and_outcome(text: str) -> tuple[str, str]:
         outcome_text = f"{outcome_head} {stop_part}".strip()
         return cond_part, outcome_text
 
+    # Two-sentence rule: "<Condition sentence>. When/If that is true, <outcome>"
+    for m_sent in re.finditer(r"\.\s+", masked):
+        tail_low = low[m_sent.end() :]
+        m_ref = re.match(
+            r"^(?:when|if)\s+(?:that|this|all\s+of\s+(?:that|this))\s+(?:is\s+true|happens)\s*,\s*",
+            tail_low,
+        )
+        if m_ref:
+            cond_part = s[: m_sent.start()].strip()
+            outcome_part = s[m_sent.end() + m_ref.end() :].strip()
+            cond_part_masked = _mask_quotes_and_parens(cond_part).lower()
+            m_look = re.match(
+                r"^(?:look\s+for|find|match|flag)\s+(?:the\s+|any\s+)?"
+                r"(?:transfers?|mfs\s+cash-?outs?|card\s+payments?|bill\s+payments?|payments?|transactions?|events?)\s+",
+                cond_part_masked,
+            )
+            if m_look:
+                rest = cond_part[m_look.end() :].strip()
+                rest_masked = _mask_quotes_and_parens(rest).lower()
+                m_where = re.search(r"\b(?:where|in\s+which)\b\s*", rest_masked)
+                if m_where:
+                    pre_where = rest[: m_where.start()].strip(" ,")
+                    post_where = rest[m_where.end() :].strip()
+                    cond_part = (
+                        f"{pre_where} and {post_where}" if pre_where else post_where
+                    )
+                else:
+                    cond_part = rest
+            return cond_part, outcome_part
+
     # Outcome last: starts with If / When / Whenever
     m_lead = re.match(r"^(whenever|if|when)\b\s*", low)
     body = s[m_lead.end() :] if m_lead else s
@@ -830,7 +860,8 @@ def _parse_shorthand_leaf(clause: str) -> dict[str, Any] | None:
         return {"fact": "event.rail", "op": "eq", "value": rail}
 
     if re.match(
-        r"^(?:the\s+customer\s+is\s+(?:an?\s+)?|it(?:'s| is)\s+for\s+)(elderly|student|salaried|business|general|expat family)(?:\s+customers?)?$",
+        r"^(?:the\s+customer\s+(?:is\s+(?:an?\s+)?|belongs\s+to\s+the\s+)|it(?:'s| is)\s+for\s+)"
+        r"(elderly|student|salaried|business|general|expat family)(?:\s+(?:customers?|segment))?$",
         low,
     ):
         for phrase, seg in _SEGMENT_WORDS:
