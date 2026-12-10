@@ -7,6 +7,7 @@ import json
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
+from app.engine import CompiledRuleset, empty_ruleset_from_raw, evaluate_ruleset
 from app.ledger import Ledger
 from app.validation import MONEY_TYPES, validate_session_and_accounts
 
@@ -44,6 +45,7 @@ class SessionState:
     config: dict[str, Any]
     known_accounts: set[str]
     ledger: Ledger
+    ruleset: CompiledRuleset
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     history: list[dict[str, Any]] = field(default_factory=list)
     ended: bool = False
@@ -106,6 +108,7 @@ class SessionManager:
                 config=cfg,
                 known_accounts=accounts,
                 ledger=Ledger.from_config(cfg),
+                ruleset=empty_ruleset_from_raw(cfg["rules"]),
             )
             self._sessions[session_id] = session
         return session
@@ -267,16 +270,25 @@ class SessionManager:
     ) -> tuple[int, dict[str, Any]]:
         """Process a single event in sequence and append to history."""
         ev_type = event["type"]
-        session.history.append(event)
         if ev_type == "SESSION_END":
             session.ended = True
+            session.history.append(event)
             return 200, dict(PLAIN_ACK)
         if ev_type == "ANALYST_VERDICT":
             session.ledger.apply_analyst_verdict(event)
+            session.history.append(event)
             return 200, dict(PLAIN_ACK)
         if ev_type not in MONEY_TYPES:
+            session.history.append(event)
             return 200, dict(PLAIN_ACK)
-        return 200, session.ledger.process_money_event(event)
+        resp = session.ledger.process_money_event(
+            event,
+            lambda ev: evaluate_ruleset(
+                session.ruleset, ev, session.ledger, session.history
+            ),
+        )
+        session.history.append(event)
+        return 200, resp
 
 
 session_manager = SessionManager()

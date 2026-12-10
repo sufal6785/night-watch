@@ -173,6 +173,18 @@ class Ledger:
             )
 
         bal = self.balances[account_id]
+        if matched_rules:
+            head = f"{decision} by {', '.join(matched_rules)} ({', '.join(reason_codes)})"
+        else:
+            head = f"{decision} by default ({', '.join(reason_codes)})"
+        if facts:
+            facts_str = ", ".join(
+                f"{k}={'null' if v is None else ('true' if v is True else ('false' if v is False else v))}"
+                for k, v in facts.items()
+            )
+            explanation = f"{head}; facts: {facts_str}."
+        else:
+            explanation = f"{head}."
         return {
             "decision": decision,
             "reason_codes": reason_codes,
@@ -180,10 +192,7 @@ class Ledger:
             "actions": actions,
             "balance_after": bal,
             "facts": facts,
-            "explanation": (
-                f"{decision} {ev_type} of {amount} on {account_id} "
-                f"({','.join(reason_codes)}); balance_after={bal}."
-            ),
+            "explanation": explanation,
         }
 
     def apply_analyst_verdict(self, event: dict[str, Any]) -> None:
