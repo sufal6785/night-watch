@@ -68,7 +68,18 @@ Secrets are read strictly from environment variables (never committed).
 
 > **Important:** Run **exactly 1 machine/instance** with **1 uvicorn worker** (`--workers 1`) and keep it awake (no cold starts > 8s, no split in-memory state).
 
-### Option A: Fly.io (Recommended)
+### Option A: Render Free (No Credit Card Required)
+
+1. Connect your GitHub repo on [render.com](https://render.com) -> **New +** -> **Blueprint** (auto-reads `render.yaml`) or **Web Service** (Runtime: **Docker**, Instance Type: **Free**, Health Check Path: `/health`).
+2. Add Environment Variables in Render:
+   - `GEMINI_API_KEY`: your Gemini API key
+   - `LLM_CHAIN`:
+     ```json
+     [{"base_url":"https://generativelanguage.googleapis.com/v1beta/openai","model":"gemini-3.5-flash","api_key_env":"GEMINI_API_KEY","reasoning_effort":"low"}]
+     ```
+3. **Keep-alive (Required for Free tier):** Render Free spins down after 15 minutes of inactivity. Create a free monitor on [cron-job.org](https://cron-job.org) or [UptimeRobot](https://uptimerobot.com) to send `GET https://<your-app>.onrender.com/health` every **5 minutes** until **12 Dec 2026 10:00 PM BDT**.
+
+### Option B: Fly.io (1 Machine, Always On)
 
 ```bash
 fly launch --no-deploy --name night-watch-ruet --region sin
@@ -79,7 +90,7 @@ fly deploy --ha=false
 
 In `fly.toml`, ensure `min_machines_running = 1` and `auto_stop_machines = "off"` under `[http_service]`.
 
-### Option B: Google Cloud Run
+### Option C: Google Cloud Run
 
 ```bash
 gcloud run deploy night-watch \
@@ -94,7 +105,7 @@ gcloud run deploy night-watch \
   --set-secrets "GEMINI_API_KEY=gemini-key:latest"
 ```
 
-### Option C: Railway
+### Option D: Railway
 
 1. Create a new project from this GitHub repo (uses `Dockerfile`).
 2. Set **Replicas = 1**, disable serverless/sleep mode (Always On).
