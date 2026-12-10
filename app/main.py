@@ -7,6 +7,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from app.session import session_manager
 from app.validation import ValidationError, parse_json_object, validate_event_shape
 
 app = FastAPI(title="Night Watch", version="0.1.0")
@@ -50,15 +51,8 @@ async def decide(request: Request) -> JSONResponse:
     try:
         event = parse_json_object(raw_body)
         validate_event_shape(event)
+        status, body = await session_manager.handle_event(event)
     except ValidationError as exc:
         return JSONResponse(status_code=exc.status, content={"error": exc.code})
 
-    return JSONResponse(
-        status_code=200,
-        content={
-            "decision": "ACK",
-            "reason_codes": ["NONE"],
-            "matched_rules": [],
-            "actions": [],
-        },
-    )
+    return JSONResponse(status_code=status, content=body)

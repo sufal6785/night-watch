@@ -215,6 +215,7 @@ async def test_valid_events_with_extra_fields_and_optional_memo() -> None:
         assert resp.json()["decision"] == "ACK"
 
     ev_null_memo = copy.deepcopy(_transfer())
+    ev_null_memo["seq"] = 3
     ev_null_memo["memo"] = None
     ev_null_memo["counterparty"]["first_seen"] = "2024-02-29"  # leap year valid
     resp = await _post_raw(json.dumps(ev_null_memo))
