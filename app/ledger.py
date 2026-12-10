@@ -23,12 +23,28 @@ RuleEvalFn = Callable[[dict[str, Any]], RuleEvalResult]
 
 
 @dataclass
+class HoldRecord:
+    """Open or resolved HOLD reservation."""
+
+    seq: int
+    account_id: str
+    amount: int
+    event_type: str
+    internal_counterparty_id: str | None = None
+    status: str = "OPEN"
+
+
+@dataclass
 class Ledger:
     """Per-night account balances, freezes, holds, and confirmed fraud payees."""
 
     balances: dict[str, int]
     hold_capacity_per_hour: int
     frozen: set[str] = field(default_factory=set)
+    holds: dict[int, HoldRecord] = field(default_factory=dict)
+    hold_counts_by_hour: dict[str, int] = field(default_factory=dict)
+    confirmed_fraud_payees: set[str] = field(default_factory=set)
+    processed_transfers: dict[int, str] = field(default_factory=dict)
 
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> Ledger:
@@ -54,6 +70,10 @@ class Ledger:
         ev_type = event["type"]
         account_id = event["account_id"]
         amount: int = event["amount"]
+        seq: int = event["seq"]
+
+        if ev_type == "TRANSFER":
+            self.processed_transfers[seq] = event["counterparty"]["account_id"]
 
         # Step 1: Money coming in (always credited, even into a frozen account).
         if ev_type in MONEY_IN_TYPES:
@@ -101,7 +121,7 @@ class Ledger:
                 ),
             }
 
-        # Step 4: Rule engine (default APPROVE when no rules are evaluated).
+        # Step 4: Rule engine.
         if rule_eval_fn is not None:
             eval_res = rule_eval_fn(event)
             decision = eval_res.decision
@@ -116,15 +136,41 @@ class Ledger:
             freeze = False
             facts = {}
 
-        # Step 6: Freeze (step 5 HOLD capacity added in next commit).
+        # Step 5: Hold capacity (per Dhaka hour YYYY-MM-DDTHH).
+        if decision == "HOLD":
+            hour_key = event["ts"][:13]
+            used = self.hold_counts_by_hour.get(hour_key, 0)
+            if used >= self.hold_capacity_per_hour:
+                decision = "APPROVE"
+                reason_codes = ["HOLD_CAPACITY_EXCEEDED"]
+            else:
+                self.hold_counts_by_hour[hour_key] = used + 1
+
+        # Step 6: Freeze.
         actions: list[dict[str, str]] = []
         if decision == "DECLINE" and freeze:
             actions = [{"type": "FREEZE", "account_id": account_id}]
             self.frozen.add(account_id)
 
         # Step 7: Apply and store.
+        internal_cp = (
+            event["counterparty"]["account_id"]
+            if (ev_type == "TRANSFER" and event["rail"] == "INTERNAL")
+            else None
+        )
         if decision == "APPROVE":
             self.balances[account_id] -= amount
+            if internal_cp is not None:
+                self.balances[internal_cp] += amount
+        elif decision == "HOLD":
+            self.balances[account_id] -= amount
+            self.holds[seq] = HoldRecord(
+                seq=seq,
+                account_id=account_id,
+                amount=amount,
+                event_type=ev_type,
+                internal_counterparty_id=internal_cp,
+            )
 
         bal = self.balances[account_id]
         return {

@@ -5,6 +5,7 @@ from __future__ import annotations
 import httpx
 import pytest
 
+from app.ledger import Ledger, RuleEvalResult
 from app.main import app
 from app.session import session_manager
 
@@ -164,3 +165,71 @@ async def test_frozen_account_blocks_money_out_allows_money_in() -> None:
         b3 = r3.json()
         assert b3["decision"] == "APPROVE"
         assert b3["balance_after"] == 7000
+
+
+def _internal_transfer(seq: int, ts: str, amount: int) -> dict:
+    return {
+        "session_id": "S-LED",
+        "seq": seq,
+        "type": "TRANSFER",
+        "ts": ts,
+        "received_at": ts,
+        "customer": _customer(),
+        "account_id": "A-1",
+        "amount": amount,
+        "rail": "INTERNAL",
+        "device_id": "D-1",
+        "geo": "Dhaka",
+        "counterparty": {
+            "account_id": "A-2",
+            "bank": "Byte City Bank",
+            "name": "Receiver",
+            "first_seen": None,
+        },
+    }
+
+
+def test_hold_capacity_per_hour_and_internal_credit() -> None:
+    ledger = Ledger(
+        balances={"A-1": 10000, "A-2": 500},
+        hold_capacity_per_hour=1,
+    )
+
+    def hold_rule(_ev: dict) -> RuleEvalResult:
+        return RuleEvalResult(
+            decision="HOLD",
+            reason_codes=["ACCOUNT_TAKEOVER"],
+            matched_rules=["R-1"],
+            freeze=False,
+            facts={"txn.hour": 22},
+        )
+
+    # First HOLD in hour 22 -> reserved, A-2 NOT credited yet
+    r1 = ledger.process_money_event(
+        _internal_transfer(2, "2026-12-10T22:10:00+06:00", 1000), hold_rule
+    )
+    assert r1["decision"] == "HOLD"
+    assert r1["reason_codes"] == ["ACCOUNT_TAKEOVER"]
+    assert r1["matched_rules"] == ["R-1"]
+    assert r1["balance_after"] == 9000
+    assert ledger.available_balance("A-2") == 500
+
+    # Second HOLD in hour 22 -> capacity exceeded -> APPROVE, matched_rules preserved, A-2 credited
+    r2 = ledger.process_money_event(
+        _internal_transfer(3, "2026-12-10T22:55:00+06:00", 2000), hold_rule
+    )
+    assert r2["decision"] == "APPROVE"
+    assert r2["reason_codes"] == ["HOLD_CAPACITY_EXCEEDED"]
+    assert r2["matched_rules"] == ["R-1"]
+    assert r2["balance_after"] == 7000
+    assert ledger.available_balance("A-2") == 2500
+
+    # New hour 23 -> capacity resets
+    r3 = ledger.process_money_event(
+        _internal_transfer(4, "2026-12-10T23:01:00+06:00", 1500), hold_rule
+    )
+    assert r3["decision"] == "HOLD"
+    assert r3["reason_codes"] == ["ACCOUNT_TAKEOVER"]
+    assert r3["balance_after"] == 5500
+    assert ledger.available_balance("A-2") == 2500
+
