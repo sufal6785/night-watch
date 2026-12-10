@@ -119,6 +119,7 @@ async def test_llm_retry_on_lint_failure_then_provider_failover() -> None:
                 LLMProvider("https://p2.example/v1", "provider-2", "k2"),
             ],
             http_client=client,
+            prefer_deterministic=False,
         )
         ruleset = await compiler.compile_ruleset(
             {
@@ -174,6 +175,7 @@ async def test_llm_single_flight_and_cache() -> None:
         compiler = RuleCompiler(
             providers=[LLMProvider("https://p1.example/v1", "m1", "k1")],
             http_client=client,
+            prefer_deterministic=False,
         )
         r1, r2 = await asyncio.gather(
             compiler.compile_ruleset(
@@ -283,6 +285,7 @@ async def test_llm_json_schema_400_falls_back_to_json_object_and_strips_fences()
         compiler = RuleCompiler(
             providers=[LLMProvider("https://compat.example/v1", "m1", "k1")],
             http_client=client,
+            prefer_deterministic=False,
         )
         rs = await compiler.compile_ruleset(
             {
@@ -338,6 +341,7 @@ async def test_llm_passes_reasoning_effort_and_additional_properties() -> None:
                 )
             ],
             http_client=client,
+            prefer_deterministic=False,
         )
         await compiler.compile_ruleset(
             {
@@ -360,3 +364,72 @@ async def test_llm_passes_reasoning_effort_and_additional_properties() -> None:
         ]
         is True
     )
+
+
+@pytest.mark.anyio
+async def test_deterministic_first_skips_llm_when_clean_and_falls_back_when_uncertain() -> None:
+    calls = 0
+
+    async def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "when": {"fact": "event.amount", "op": "gte", "value": 500},
+                                    "then": {"decision": "HOLD", "reason": "ACCOUNT_TAKEOVER", "freeze": False},
+                                    "stop": False,
+                                }
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        compiler = RuleCompiler(
+            providers=[LLMProvider("https://p1.example/v1", "m1", "k1")],
+            http_client=client,
+        )
+        # Clean §1.7 text -> deterministic succeeds, 0 LLM calls
+        rs1 = await compiler.compile_ruleset(
+            {
+                "version": "R-1",
+                "default": {"decision": "APPROVE", "reason": "NONE"},
+                "rules": [
+                    {
+                        "id": "R-DET",
+                        "priority": 1,
+                        "enabled": True,
+                        "text": "If the amount is 500 Taka or more, then hold it as an account takeover, and keep checking the rest.",
+                    }
+                ],
+            }
+        )
+        assert calls == 0
+        assert rs1.rules[0].when == {"fact": "event.amount", "op": "gte", "value": 500}
+
+        # Unfamiliar phrasing deterministic can't parse -> falls back to LLM
+        rs2 = await compiler.compile_ruleset(
+            {
+                "version": "R-2",
+                "default": {"decision": "APPROVE", "reason": "NONE"},
+                "rules": [
+                    {
+                        "id": "R-UNFAM",
+                        "priority": 1,
+                        "enabled": True,
+                        "text": "Flag whenever 500 Taka or more moves; hold for analysts as account takeover and keep checking the rest.",
+                    }
+                ],
+            }
+        )
+        assert calls == 1
+        assert rs2.rules[0].when == {"fact": "event.amount", "op": "gte", "value": 500}

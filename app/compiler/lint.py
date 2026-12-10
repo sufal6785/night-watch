@@ -7,7 +7,24 @@ from typing import Any
 
 from app.compiler.catalog import get_all_fact_keywords
 from app.engine import CompiledRule
-from app.validation import DECISIONS, REASONS, is_strict_int
+from app.validation import (
+    AGE_BANDS,
+    DECISIONS,
+    ENTRY_MODES,
+    RAILS,
+    REASONS,
+    SEGMENTS,
+    VERDICTS,
+    is_strict_int,
+)
+
+_ENUM_FIELD_VALUES: dict[str, frozenset[str]] = {
+    "event.customer.segment": SEGMENTS,
+    "event.customer.age_band": AGE_BANDS,
+    "event.rail": RAILS,
+    "event.entry_mode": ENTRY_MODES,
+    "event.verdict": VERDICTS,
+}
 
 VALID_OPS = frozenset(
     {"eq", "neq", "gt", "gte", "lt", "lte", "in", "not_in", "contains_any", "is_missing"}
@@ -175,6 +192,13 @@ def lint_compiled_rule(text: str, rule: CompiledRule) -> list[str]:
             ast_feature_nums.add(100)
 
         val = leaf.get("value")
+        op = leaf.get("op")
+        if fact in _ENUM_FIELD_VALUES and op in ("eq", "neq", "in", "not_in"):
+            allowed = _ENUM_FIELD_VALUES[fact]
+            vals_to_check = val if isinstance(val, list) else [val]
+            for elem in vals_to_check:
+                if isinstance(elem, str) and elem not in allowed:
+                    errors.append(f"Invalid enum value {elem!r} for {fact}.")
         if is_strict_int(val):
             ast_ints.append(val)
         elif isinstance(val, str):

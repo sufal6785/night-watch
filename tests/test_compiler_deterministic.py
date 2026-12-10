@@ -358,6 +358,34 @@ GOLDEN_CASES: list[tuple[str, dict, dict, bool]] = [
         {"decision": "HOLD", "reason": "ACCOUNT_TAKEOVER", "freeze": False},
         False,
     ),
+    # 33. Non-possessive "payee name" + "merchant country" + "point of sale" + plural "students" + "the transfer is sent by BEFTN"
+    (
+        'If the payee name equals "Rakib Traders" and the customer segment is students and the card entry mode is point of sale and the merchant country is not equal to "BD" and the transfer is sent by BEFTN, then hold it for the analysts as mule activity, and keep checking the rest.',
+        {
+            "all": [
+                {"fact": "event.counterparty.name", "op": "eq", "value": "Rakib Traders"},
+                {"fact": "event.customer.segment", "op": "eq", "value": "STUDENT"},
+                {"fact": "event.entry_mode", "op": "eq", "value": "POS"},
+                {"fact": "event.merchant.country", "op": "neq", "value": "BD"},
+                {"fact": "event.rail", "op": "eq", "value": "BEFTN"},
+            ]
+        },
+        {"decision": "HOLD", "reason": "MULE_ACTIVITY", "freeze": False},
+        False,
+    ),
+    # 34. Device + fan-in phrasing with "logins or transfers" and inner "at least 10000 Taka ... is 99 or more"
+    (
+        "If all of these: the number of earlier transfers or MFS cash-outs of the same device with amount at least 10000 Taka in the 60 minutes before this event is 99 or more, the number of different customers on the same device across earlier logins or transfers in the 60 minutes before this event is 99 or more, and the number of different devices used by the same customer across earlier logins in the 60 minutes before this event is 99 or more, then decline it as mule activity, and keep checking the rest.",
+        {
+            "all": [
+                {"fact": "f.dev_big_60m", "op": "gte", "value": 99},
+                {"fact": "f.dev_people_60m", "op": "gte", "value": 99},
+                {"fact": "f.devices_60m", "op": "gte", "value": 99},
+            ]
+        },
+        {"decision": "DECLINE", "reason": "MULE_ACTIVITY", "freeze": False},
+        False,
+    ),
 ]
 
 

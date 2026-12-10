@@ -32,12 +32,22 @@ _EVENT_TYPE_WORDS: list[tuple[str, str]] = [
 ]
 
 _SEGMENT_WORDS: list[tuple[str, str]] = [
+    ("expat families", "EXPAT_FAMILY"),
     ("expat family", "EXPAT_FAMILY"),
     ("expat_family", "EXPAT_FAMILY"),
+    ("salaried customers", "SALARIED"),
+    ("salaried customer", "SALARIED"),
     ("salaried", "SALARIED"),
+    ("business customers", "BUSINESS"),
+    ("business customer", "BUSINESS"),
     ("business", "BUSINESS"),
+    ("elderly customers", "ELDERLY"),
+    ("elderly customer", "ELDERLY"),
     ("elderly", "ELDERLY"),
+    ("students", "STUDENT"),
     ("student", "STUDENT"),
+    ("general customers", "GENERAL"),
+    ("general customer", "GENERAL"),
     ("general", "GENERAL"),
 ]
 
@@ -155,11 +165,13 @@ def _is_non_boolean_connector(masked_low: str, start: int, end: int, word: str) 
         or after.startswith("less")
         or after.startswith("null")
         or after.startswith("logins")
+        or after.startswith("transfers")
         or after.startswith("mfs")
         or after.startswith("card")
         or after.startswith("bill")
         or before.endswith("missing")
         or before.endswith("transfers")
+        or before.endswith("logins")
     ):
         return True
     last_list_op = max(
@@ -365,6 +377,8 @@ def _parse_single_value(raw: str) -> Any:
     for mode in ("ONLINE", "POS"):
         if low == mode.lower():
             return mode
+    if low in ("point of sale", "at a point of sale"):
+        return "POS"
     for verdict in ("FRAUD", "LEGIT"):
         if low == verdict.lower():
             return verdict
@@ -712,17 +726,17 @@ def _extract_feature_or_fact(clause_text: str) -> str | None:
         return "event.entry_mode"
     if "biller category" in no_quotes or "kind of bill" in no_quotes:
         return "event.biller_category"
-    if "payee's bank" in no_quotes or "counterparty bank" in no_quotes:
+    if "payee's bank" in no_quotes or "payee bank" in no_quotes or "counterparty bank" in no_quotes:
         return "event.counterparty.bank"
-    if "payee's name" in no_quotes or "counterparty name" in no_quotes:
+    if "payee's name" in no_quotes or "payee name" in no_quotes or "counterparty name" in no_quotes:
         return "event.counterparty.name"
-    if "payee's account" in no_quotes or "counterparty account" in no_quotes:
+    if "payee's account" in no_quotes or "payee account" in no_quotes or "counterparty account" in no_quotes:
         return "event.counterparty.account_id"
-    if "beneficiary's bank" in no_quotes or "saved payee's bank" in no_quotes:
+    if "beneficiary's bank" in no_quotes or "beneficiary bank" in no_quotes or "saved payee's bank" in no_quotes:
         return "event.beneficiary.bank"
-    if "beneficiary's name" in no_quotes or "saved payee's name" in no_quotes:
+    if "beneficiary's name" in no_quotes or "beneficiary name" in no_quotes or "saved payee's name" in no_quotes:
         return "event.beneficiary.name"
-    if "beneficiary account" in no_quotes or "saved payee" in no_quotes:
+    if "beneficiary's account" in no_quotes or "beneficiary account" in no_quotes or "saved payee" in no_quotes:
         return "event.beneficiary.account_id"
     if "source country" in no_quotes or "remittance came from" in no_quotes:
         return "event.source_country"
@@ -783,7 +797,7 @@ def _parse_shorthand_leaf(clause: str) -> dict[str, Any] | None:
         return {"fact": "counterparty.confirmed_fraud", "op": "eq", "value": True}
 
     if re.match(
-        r"^(?:it(?:'s| is)\s+sent\s+by|sent\s+by|over)\s+(npsb|beftn|rtgs|internal)$",
+        r"^(?:(?:it(?:'s| is)|(?:the|this)\s+transfer\s+is)\s+sent\s+(?:by|via|over)|sent\s+(?:by|via|over)|over)\s+(npsb|beftn|rtgs|internal)$",
         low,
     ):
         rail = low.split()[-1].upper()
@@ -903,14 +917,18 @@ def _parse_leaf(clause: str) -> dict[str, Any]:
         (r"\bmore\s+than\s+(-?\d+)\b", "gt"),
         (r"\bless\s+than\s+(-?\d+)\b", "lt"),
     ]
+    best_match: tuple[int, int, str, int] | None = None
     for pat, op in boundary_patterns:
-        m = re.search(pat, low_masked)
-        if m:
+        for m in re.finditer(pat, low_masked):
             num = int(m.group(1))
-            fact = _extract_feature_or_fact(s)
-            if not fact:
-                fact = _unknown_slug(s[: m.start()])
-            return {"fact": fact, "op": op, "value": num}
+            if best_match is None or m.end() > best_match[0]:
+                best_match = (m.end(), m.start(), op, num)
+    if best_match is not None:
+        _, m_start, op, num = best_match
+        fact = _extract_feature_or_fact(s)
+        if not fact:
+            fact = _unknown_slug(s[:m_start])
+        return {"fact": fact, "op": op, "value": num}
 
     # 6. Fallback simple 'is <val>'
     m = re.search(r"\bis\b", low_masked)

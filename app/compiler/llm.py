@@ -238,11 +238,17 @@ class RuleCompiler:
         http_client: httpx.AsyncClient | None = None,
         per_call_timeout_s: float = 3.0,
         total_budget_s: float = 5.5,
+        prefer_deterministic: bool = True,
+        circuit_cooldown_s: float = 30.0,
     ) -> None:
         self._providers_override = providers
         self._http_client = http_client
+        self._owned_client: httpx.AsyncClient | None = None
         self._per_call_timeout_s = per_call_timeout_s
         self._total_budget_s = total_budget_s
+        self._prefer_deterministic = prefer_deterministic
+        self._circuit_cooldown_s = circuit_cooldown_s
+        self._provider_open_until: dict[tuple[str, str], float] = {}
         self._cache: dict[str, tuple[dict[str, Any], dict[str, Any], bool]] = {}
         self._inflight: dict[
             str, asyncio.Future[tuple[dict[str, Any], dict[str, Any], bool]]
@@ -250,9 +256,17 @@ class RuleCompiler:
         self._system_prompt = build_system_prompt()
 
     def clear_cache(self) -> None:
-        """Clear compiled rule cache (intended for tests)."""
+        """Clear compiled rule cache and circuit breaker state (intended for tests)."""
         self._cache.clear()
         self._inflight.clear()
+        self._provider_open_until.clear()
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._http_client is not None:
+            return self._http_client
+        if self._owned_client is None or self._owned_client.is_closed:
+            self._owned_client = httpx.AsyncClient()
+        return self._owned_client
 
     def _get_providers(self) -> list[LLMProvider]:
         if self._providers_override is not None:
@@ -317,89 +331,100 @@ class RuleCompiler:
         if not providers:
             return None
 
-        owns_client = self._http_client is None
-        client = (
-            self._http_client
-            if self._http_client is not None
-            else httpx.AsyncClient()
-        )
-        try:
-            for provider in providers:
-                messages: list[dict[str, str]] = [
-                    {"role": "system", "content": self._system_prompt},
-                    {"role": "user", "content": text},
-                ]
-                for attempt in range(2):
-                    remaining = deadline - time.monotonic()
-                    if remaining < 0.5:
-                        return None
-                    call_timeout = min(self._per_call_timeout_s, remaining)
-                    try:
-                        raw_ast = await self._call_provider(
-                            client, provider, messages, call_timeout
-                        )
-                    except Exception as exc:
-                        logger.warning(
-                            "LLM compile error (%s attempt %d): %s",
-                            provider.model,
-                            attempt + 1,
-                            exc,
-                        )
-                        break  # Try next provider on transport/API failure
-
-                    when = raw_ast.get("when")
-                    then = raw_ast.get("then")
-                    stop = raw_ast.get("stop")
-                    if (
-                        not isinstance(when, dict)
-                        or not isinstance(then, dict)
-                        or not isinstance(stop, bool)
-                    ):
-                        lint_errors = ["Top-level response must have when (object), then (object), stop (bool)."]
-                    else:
-                        if "freeze" not in then:
-                            then = {**then, "freeze": False}
-                        candidate = CompiledRule(
-                            id="_lint",
-                            priority=0,
-                            enabled=True,
-                            when=when,
-                            then=then,
-                            stop=stop,
-                        )
-                        lint_errors = lint_compiled_rule(text, candidate)
-
-                    if not lint_errors:
-                        return when, then, stop
-
-                    logger.info(
-                        "LLM lint failed (%s attempt %d): %s",
+        client = self._get_client()
+        now = time.monotonic()
+        for provider in providers:
+            pkey = (provider.base_url, provider.model)
+            if self._provider_open_until.get(pkey, 0.0) > now:
+                continue
+            messages: list[dict[str, str]] = [
+                {"role": "system", "content": self._system_prompt},
+                {"role": "user", "content": text},
+            ]
+            for attempt in range(2):
+                remaining = deadline - time.monotonic()
+                if remaining < 0.5:
+                    return None
+                call_timeout = min(self._per_call_timeout_s, remaining)
+                try:
+                    raw_ast = await self._call_provider(
+                        client, provider, messages, call_timeout
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "LLM compile error (%s attempt %d): %s",
                         provider.model,
                         attempt + 1,
-                        lint_errors,
+                        exc,
                     )
-                    if attempt == 0:
-                        messages.append(
-                            {"role": "assistant", "content": json.dumps(raw_ast)}
-                        )
-                        messages.append(
-                            {
-                                "role": "user",
-                                "content": (
-                                    "Fix these lint errors and return corrected JSON:\n- "
-                                    + "\n- ".join(lint_errors)
-                                ),
-                            }
-                        )
-            return None
-        finally:
-            if owns_client:
-                await client.aclose()
+                    self._provider_open_until[pkey] = (
+                        time.monotonic() + self._circuit_cooldown_s
+                    )
+                    break  # Try next provider on transport/API failure
+
+                when = raw_ast.get("when")
+                then = raw_ast.get("then")
+                stop = raw_ast.get("stop")
+                if (
+                    not isinstance(when, dict)
+                    or not isinstance(then, dict)
+                    or not isinstance(stop, bool)
+                ):
+                    lint_errors = ["Top-level response must have when (object), then (object), stop (bool)."]
+                else:
+                    if "freeze" not in then:
+                        then = {**then, "freeze": False}
+                    candidate = CompiledRule(
+                        id="_lint",
+                        priority=0,
+                        enabled=True,
+                        when=when,
+                        then=then,
+                        stop=stop,
+                    )
+                    lint_errors = lint_compiled_rule(text, candidate)
+
+                if not lint_errors:
+                    self._provider_open_until.pop(pkey, None)
+                    return when, then, stop
+
+                logger.info(
+                    "LLM lint failed (%s attempt %d): %s",
+                    provider.model,
+                    attempt + 1,
+                    lint_errors,
+                )
+                if attempt == 0:
+                    messages.append(
+                        {"role": "assistant", "content": json.dumps(raw_ast)}
+                    )
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "Fix these lint errors and return corrected JSON:\n- "
+                                + "\n- ".join(lint_errors)
+                            ),
+                        }
+                    )
+        return None
+
+    @staticmethod
+    def _has_unknown_fact(cond: dict[str, Any]) -> bool:
+        if "fact" in cond:
+            return str(cond["fact"]).startswith("unknown.")
+        if "all" in cond:
+            return any(RuleCompiler._has_unknown_fact(c) for c in cond["all"])
+        if "any" in cond:
+            return any(RuleCompiler._has_unknown_fact(c) for c in cond["any"])
+        if "not" in cond:
+            return RuleCompiler._has_unknown_fact(cond["not"])
+        return False
 
     async def compile_rule_text(
         self, text: str, deadline: float
     ) -> tuple[dict[str, Any], dict[str, Any], bool]:
-        """Compile rule text using cache, single-flight, LLM chain, and deterministic fallback."""
+        """Compile rule text: cache -> deterministic+lint -> LLM fallback."""
         if text in self._cache:
             return self._cache[text]
 
@@ -413,13 +438,35 @@ class RuleCompiler:
         self._inflight[text] = fut
 
         try:
+            det_res: tuple[dict[str, Any], dict[str, Any], bool] | None = None
+            det_clean = False
+            if self._prefer_deterministic:
+                try:
+                    det = compile_rule_deterministic(
+                        {"id": "_det", "priority": 0, "enabled": True, "text": text}
+                    )
+                    if not lint_compiled_rule(text, det):
+                        det_res = (det.when, det.then, det.stop)
+                        det_clean = not self._has_unknown_fact(det.when)
+                except Exception:
+                    det_res = None
+
+            if det_res is not None and det_clean:
+                self._cache[text] = det_res
+                fut.set_result(det_res)
+                return det_res
+
             llm_res = await self._compile_via_llm(text, deadline)
             if llm_res is not None:
                 self._cache[text] = llm_res
                 fut.set_result(llm_res)
                 return llm_res
 
-            # Fallback to deterministic parser
+            if det_res is not None:
+                self._cache[text] = det_res
+                fut.set_result(det_res)
+                return det_res
+
             det = compile_rule_deterministic(
                 {"id": "_det", "priority": 0, "enabled": True, "text": text}
             )
