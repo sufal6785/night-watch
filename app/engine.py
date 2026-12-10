@@ -185,11 +185,14 @@ def combine_matched_rules(
 ) -> tuple[str, list[str], list[str], bool]:
     """Combine matched rules into (decision, reason_codes, matched_rule_ids, freeze).
 
-    Isolated combination policy (not explicitly specified in the PDFs):
+    Rules (matching judge clarifications):
     - No matched rules -> (default_decision, [default_reason], [], False).
     - Strictest decision among matched rules: DECLINE > HOLD > APPROVE.
-    - reason_codes preserve evaluation order, de-duplicated, dropping NONE when
-      any non-NONE reason is present; ['NONE'] if all matched reasons are NONE.
+    - matched_rules lists ALL matched rule IDs in evaluation order.
+    - reason_codes includes reasons ONLY from matched rules whose decision
+      equals the winning decision, in evaluation order, de-duplicated, dropping
+      NONE when any non-NONE reason is present; ['NONE'] if all winning reasons
+      are NONE.
     - freeze is True iff final decision is DECLINE and at least one matched
       DECLINE rule has freeze=True.
     """
@@ -204,6 +207,8 @@ def combine_matched_rules(
 
     reasons_dedup: list[str] = []
     for r in matched:
+        if r.then["decision"] != decision:
+            continue
         reason = r.then["reason"]
         if reason not in reasons_dedup:
             reasons_dedup.append(reason)

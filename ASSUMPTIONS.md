@@ -11,8 +11,8 @@ Where the PDFs are silent on an edge detail, the behaviour is isolated in a sing
 2. **Rule combination policy (`app/engine.py: combine_matched_rules`)**
    - When multiple enabled rules match in `(priority, id)` evaluation order:
      - Final `decision` is the strictest among matched rules: `DECLINE > HOLD > APPROVE`.
-     - `matched_rules` lists matched rule IDs in evaluation order.
-     - `reason_codes` preserves matched rule reasons in evaluation order, de-duplicated, dropping `"NONE"` whenever any non-`"NONE"` reason is present (and returning `["NONE"]` if all matched reasons are `"NONE"`).
+     - `matched_rules` lists all matched rule IDs in evaluation order.
+     - `reason_codes` includes reasons **only from matched rules whose decision equals the winning decision**, in evaluation order, de-duplicated, dropping `"NONE"` whenever any non-`"NONE"` winning reason is present (and returning `["NONE"]` if all winning reasons are `"NONE"`).
      - `freeze` is `True` iff the final decision is `DECLINE` and at least one matched `DECLINE` rule has `freeze = True`.
    - When zero rules match, uses the live ruleset's `default.decision` and `[default.reason]`.
 

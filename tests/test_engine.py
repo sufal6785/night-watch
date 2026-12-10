@@ -169,8 +169,8 @@ def test_priority_codepoint_order_stop_combination_and_facts_echo() -> None:
     assert res.matched_rules == ["R-A", "R-B", "R-C"]
     # Strictest: DECLINE > HOLD > APPROVE
     assert res.decision == "DECLINE"
-    # R-A had NONE, dropped because R-B and R-C have non-NONE reasons, in evaluation order
-    assert res.reason_codes == ["ACCOUNT_TAKEOVER", "MULE_ACTIVITY"]
+    # reason_codes includes reasons ONLY from winning decision (DECLINE -> R-C), excluding HOLD reasons
+    assert res.reason_codes == ["MULE_ACTIVITY"]
     assert res.freeze is True
     # facts includes ALL enabled rules' built-in/f.* facts (even R-AFTER-STOP), never event.*, never R-DISABLED
     assert res.facts == {
@@ -194,3 +194,51 @@ def test_combine_all_none_reasons_keeps_single_none() -> None:
     assert reasons == ["NONE"]
     assert matched == ["R-1"]
     assert freeze is False
+
+
+def test_combine_filters_reasons_to_winning_decision_and_drops_none() -> None:
+    r_h1 = CompiledRule(
+        id="R-H1",
+        priority=1,
+        enabled=True,
+        when={"all": []},
+        then={"decision": "HOLD", "reason": "ACCOUNT_TAKEOVER", "freeze": False},
+        stop=False,
+    )
+    r_d_none = CompiledRule(
+        id="R-D-NONE",
+        priority=2,
+        enabled=True,
+        when={"all": []},
+        then={"decision": "DECLINE", "reason": "NONE", "freeze": False},
+        stop=False,
+    )
+    r_h2 = CompiledRule(
+        id="R-H2",
+        priority=3,
+        enabled=True,
+        when={"all": []},
+        then={"decision": "HOLD", "reason": "CARD_TESTING", "freeze": False},
+        stop=False,
+    )
+    # Winning DECLINE has only NONE -> ['NONE'], losing HOLD reasons excluded
+    dec, reasons, matched, _ = combine_matched_rules([r_h1, r_d_none, r_h2], "APPROVE", "NONE")
+    assert dec == "DECLINE"
+    assert matched == ["R-H1", "R-D-NONE", "R-H2"]
+    assert reasons == ["NONE"]
+
+    # Two winning DECLINEs (NONE + MULE_ACTIVITY) -> NONE dropped, HOLD excluded
+    r_d_mule = CompiledRule(
+        id="R-D-MULE",
+        priority=4,
+        enabled=True,
+        when={"all": []},
+        then={"decision": "DECLINE", "reason": "MULE_ACTIVITY", "freeze": False},
+        stop=False,
+    )
+    dec2, reasons2, matched2, _ = combine_matched_rules(
+        [r_h1, r_d_none, r_h2, r_d_mule], "APPROVE", "NONE"
+    )
+    assert dec2 == "DECLINE"
+    assert matched2 == ["R-H1", "R-D-NONE", "R-H2", "R-D-MULE"]
+    assert reasons2 == ["MULE_ACTIVITY"]
