@@ -7,6 +7,7 @@ import json
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
+from app.compiler.llm import CompilationFailedError, RuleCompiler, default_compiler
 from app.engine import CompiledRuleset, empty_ruleset_from_raw, evaluate_ruleset
 from app.ledger import Ledger
 from app.validation import MONEY_TYPES, validate_session_and_accounts
@@ -17,6 +18,13 @@ PLAIN_ACK: dict[str, Any] = {
     "matched_rules": [],
     "actions": [],
 }
+
+
+class _CompileFailedSentinel:
+    """Internal marker indicating ruleset compilation failed (HTTP 422)."""
+
+
+_COMPILE_FAILED = _CompileFailedSentinel()
 
 
 def event_fingerprint(event: dict[str, Any]) -> str:
@@ -62,20 +70,16 @@ class SessionState:
     gap_seq: int | None = None
 
 
-EventProcessor = Callable[[SessionState, dict[str, Any], Any], tuple[int, dict[str, Any]]]
-PrecompileStarter = Callable[[dict[str, Any]], asyncio.Task[Any] | None]
-
-
 class SessionManager:
     """Registry of isolated night sessions."""
 
-    def __init__(self) -> None:
+    def __init__(self, compiler: RuleCompiler | None = None) -> None:
         self._sessions: dict[str, SessionState] = {}
-        self._precompile_starter: PrecompileStarter | None = None
+        self._compiler: RuleCompiler = compiler or default_compiler
 
-    def set_precompile_starter(self, starter: PrecompileStarter | None) -> None:
-        """Register optional precompilation hook for SESSION_START/RULES_UPDATE."""
-        self._precompile_starter = starter
+    def set_compiler(self, compiler: RuleCompiler) -> None:
+        """Replace the active RuleCompiler (useful for tests)."""
+        self._compiler = compiler
 
     def clear(self) -> None:
         """Cancel timers and reset all sessions (intended for tests)."""
@@ -92,6 +96,29 @@ class SessionManager:
     def get(self, session_id: str) -> SessionState | None:
         """Return existing session or None."""
         return self._sessions.get(session_id)
+
+    def _start_compile_task(
+        self, event: dict[str, Any], gap_wait_s: float = 0.0
+    ) -> asyncio.Task[Any] | None:
+        """Start compiling SESSION_START/RULES_UPDATE immediately in background."""
+        ev_type = event["type"]
+        if ev_type == "SESSION_START":
+            raw_rules = event["config"]["rules"]
+        elif ev_type == "RULES_UPDATE":
+            raw_rules = event["rules"]
+        else:
+            return None
+
+        # Keep budget well inside 8s HTTP timeout (minus any gap wait)
+        budget = max(1.0, 5.5 - gap_wait_s)
+
+        async def _run() -> CompiledRuleset | _CompileFailedSentinel:
+            try:
+                return await self._compiler.compile_ruleset(raw_rules, budget_s=budget)
+            except CompilationFailedError:
+                return _COMPILE_FAILED
+
+        return asyncio.create_task(_run())
 
     def _get_or_create_for_event(self, event: dict[str, Any]) -> SessionState:
         """Validate session existence/accounts and return the SessionState."""
@@ -147,11 +174,8 @@ class SessionManager:
 
             elif seq > session.next_seq:
                 fut: asyncio.Future[tuple[int, dict[str, Any]]] = loop.create_future()
-                if self._precompile_starter is not None and event["type"] in (
-                    "SESSION_START",
-                    "RULES_UPDATE",
-                ):
-                    precompile_task = self._precompile_starter(event)
+                gap_s = session.config["gap_timeout_ms"] / 1000.0
+                precompile_task = self._start_compile_task(event, gap_wait_s=gap_s)
                 session.pending[seq] = PendingEntry(
                     fingerprint=fp,
                     event=event,
@@ -166,16 +190,11 @@ class SessionManager:
                 self._cancel_gap_timer_locked(session)
                 proc_fut = loop.create_future()
                 session.processing[seq] = (fp, proc_fut)
-                if self._precompile_starter is not None and event["type"] in (
-                    "SESSION_START",
-                    "RULES_UPDATE",
-                ):
-                    precompile_task = self._precompile_starter(event)
+                precompile_task = self._start_compile_task(event, gap_wait_s=0.0)
 
         if wait_future is not None:
             return await asyncio.shield(wait_future)
 
-        # Process seq == session.next_seq (with precompile awaited outside lock if any)
         compiled_payload = None
         if precompile_task is not None:
             compiled_payload = await precompile_task
@@ -266,21 +285,42 @@ class SessionManager:
         self,
         session: SessionState,
         event: dict[str, Any],
-        _compiled_payload: Any = None,
+        compiled_payload: Any = None,
     ) -> tuple[int, dict[str, Any]]:
         """Process a single event in sequence and append to history."""
         ev_type = event["type"]
+
+        if ev_type == "SESSION_START":
+            session.history.append(event)
+            if isinstance(compiled_payload, _CompileFailedSentinel):
+                session.ruleset = empty_ruleset_from_raw(event["config"]["rules"])
+                return 422, {"error": "COMPILATION_FAILED"}
+            if isinstance(compiled_payload, CompiledRuleset):
+                session.ruleset = compiled_payload
+            return 200, dict(PLAIN_ACK)
+
+        if ev_type == "RULES_UPDATE":
+            session.history.append(event)
+            if isinstance(compiled_payload, _CompileFailedSentinel):
+                return 422, {"error": "COMPILATION_FAILED"}
+            if isinstance(compiled_payload, CompiledRuleset):
+                session.ruleset = compiled_payload
+            return 200, dict(PLAIN_ACK)
+
         if ev_type == "SESSION_END":
             session.ended = True
             session.history.append(event)
             return 200, dict(PLAIN_ACK)
+
         if ev_type == "ANALYST_VERDICT":
             session.ledger.apply_analyst_verdict(event)
             session.history.append(event)
             return 200, dict(PLAIN_ACK)
+
         if ev_type not in MONEY_TYPES:
             session.history.append(event)
             return 200, dict(PLAIN_ACK)
+
         resp = session.ledger.process_money_event(
             event,
             lambda ev: evaluate_ruleset(

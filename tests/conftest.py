@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from app.compiler.llm import default_compiler
 from app.session import session_manager
 
 
@@ -15,5 +16,7 @@ def anyio_backend() -> str:
 
 @pytest.fixture(autouse=True)
 def _reset_sessions() -> None:
-    """Ensure isolated session state per test."""
+    """Ensure isolated session state and compiler state per test."""
     session_manager.clear()
+    default_compiler.clear_cache()
+    session_manager.set_compiler(default_compiler)
