@@ -275,9 +275,24 @@ class RuleCompiler:
             headers=headers,
             timeout=timeout_s,
         )
+        if resp.status_code == 400:
+            payload["response_format"] = {"type": "json_object"}
+            resp = await client.post(
+                f"{provider.base_url}/chat/completions",
+                json=payload,
+                headers=headers,
+                timeout=timeout_s,
+            )
         resp.raise_for_status()
         data = resp.json()
-        content = data["choices"][0]["message"]["content"]
+        content = data["choices"][0]["message"]["content"].strip()
+        if content.startswith("```"):
+            lines = content.splitlines()
+            if lines and lines[0].startswith("```"):
+                lines = lines[1:]
+            if lines and lines[-1].strip() == "```":
+                lines = lines[:-1]
+            content = "\n".join(lines).strip()
         parsed = json.loads(content)
         if not isinstance(parsed, dict):
             raise ValueError("LLM response content is not a JSON object.")

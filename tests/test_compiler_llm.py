@@ -257,3 +257,45 @@ async def test_best_effort_skips_bad_rule_unless_all_fail() -> None:
                 "rules": [{"id": "R-BAD", "priority": 1, "enabled": True, "text": "gibberish"}],
             }
         )
+
+
+@pytest.mark.anyio
+async def test_llm_json_schema_400_falls_back_to_json_object_and_strips_fences() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if body["response_format"]["type"] == "json_schema":
+            return httpx.Response(400, json={"error": "json_schema unsupported"})
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": '```json\n{"when": {"fact": "event.amount", "op": "gte", "value": 500}, "then": {"decision": "HOLD", "reason": "ACCOUNT_TAKEOVER", "freeze": false}, "stop": false}\n```'
+                        }
+                    }
+                ]
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        compiler = RuleCompiler(
+            providers=[LLMProvider("https://compat.example/v1", "m1", "k1")],
+            http_client=client,
+        )
+        rs = await compiler.compile_ruleset(
+            {
+                "version": "R-1",
+                "default": {"decision": "APPROVE", "reason": "NONE"},
+                "rules": [
+                    {
+                        "id": "R-FENCE",
+                        "priority": 1,
+                        "enabled": True,
+                        "text": "If the amount is 500 Taka or more, then hold it as an account takeover, and keep checking the rest.",
+                    }
+                ],
+            }
+        )
+    assert rs.rules[0].when == {"fact": "event.amount", "op": "gte", "value": 500}
