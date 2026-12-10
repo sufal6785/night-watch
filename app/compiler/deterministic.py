@@ -257,7 +257,7 @@ def _split_condition_and_outcome(text: str) -> tuple[str, str]:
                 low = masked.lower()
                 break
 
-        m_when = re.search(r"\b(when|if)\b", low)
+        m_when = re.search(r"\b(whenever|when|if)\b", low)
         if not m_when:
             raise ValueError(f"Outcome-first rule missing when/if: {text}")
         outcome_head = s[: m_when.start()].strip().rstrip(",")
@@ -277,8 +277,8 @@ def _split_condition_and_outcome(text: str) -> tuple[str, str]:
         outcome_text = f"{outcome_head} {stop_part}".strip()
         return cond_part, outcome_text
 
-    # Outcome last: starts with If / When
-    m_lead = re.match(r"^(if|when)\b\s*", low)
+    # Outcome last: starts with If / When / Whenever
+    m_lead = re.match(r"^(whenever|if|when)\b\s*", low)
     body = s[m_lead.end() :] if m_lead else s
     body_masked = _mask_quotes_and_parens(body).lower()
 
@@ -309,11 +309,17 @@ def _split_top_level_delim(text: str, pattern: str) -> list[str]:
 
 
 def _split_list_items(text: str) -> list[str]:
-    """Split spoken list items in 'all of these: A, B, and C' or 'any one of these: A, B, or C'."""
+    """Split spoken list items in 'all of these: A, B, and C' or 'any one of these: (1) A; (2) B'."""
     masked = _mask_quotes_and_parens(text).lower()
+    if ";" in masked:
+        return [
+            re.sub(r"^(?:and|or)\s+", "", p.strip(" ,;"), flags=re.IGNORECASE).strip()
+            for p in _split_top_level_delim(text, r";")
+            if p.strip(" ,;")
+        ]
     depth = 0
     split_points: list[tuple[int, int]] = []
-    for tok in re.finditer(r",|\b(?:both|either|and|or)\b", masked):
+    for tok in re.finditer(r";|,|\b(?:both|either|and|or)\b", masked):
         w = tok.group(0)
         if w in ("both", "either"):
             depth += 1
@@ -321,12 +327,11 @@ def _split_list_items(text: str) -> list[str]:
             if not _is_non_boolean_connector(masked, tok.start(), tok.end(), w):
                 depth -= 1
         elif depth == 0:
-            if w == ",":
+            if w in (",", ";"):
                 split_points.append((tok.start(), tok.end()))
             elif w in ("and", "or"):
                 if _is_non_boolean_connector(masked, tok.start(), tok.end(), w):
                     continue
-                # Only split on 'and'/'or' if not immediately after a comma already captured
                 if split_points and not masked[split_points[-1][1] : tok.start()].strip():
                     split_points[-1] = (split_points[-1][0], tok.end())
                 else:
@@ -335,11 +340,11 @@ def _split_list_items(text: str) -> list[str]:
     items: list[str] = []
     last = 0
     for start, end in split_points:
-        item = text[last:start].strip(" ,")
+        item = text[last:start].strip(" ,;")
         if item:
             items.append(item)
         last = end
-    tail = text[last:].strip(" ,")
+    tail = text[last:].strip(" ,;")
     if tail:
         items.append(tail)
     return items
@@ -481,7 +486,9 @@ def _extract_feature_or_fact(clause_text: str) -> str | None:
 
     # --- f.* features ---
     # 1. mins_since_*
-    if "sim" in no_quotes and ("swapped" in no_quotes or "sim swap" in no_quotes):
+    if "sim" in no_quotes and (
+        "swapped" in no_quotes or "sim swap" in no_quotes or "replaced" in no_quotes
+    ):
         return "f.mins_since_sim_swap"
     if (
         "device change" in no_quotes
@@ -785,10 +792,29 @@ def _parse_shorthand_leaf(clause: str) -> dict[str, Any] | None:
     low = clause.strip().lower()
 
     if re.match(
-        r"^(?:it(?:'s| is)\s+a\s+transfer\s+to\s+)?a\s+payee\s+(?:they|this customer|the customer)\s+ha(?:s|ve)\s+never\s+paid\s+before$",
+        r"^(?:it(?:'s| is)\s+a\s+transfer\s+to\s+)?(?:a|the)\s+payee\s+(?:they|this customer|the customer)\s+ha(?:s|ve)\s+never\s+paid\s+before$",
+        low,
+    ) or re.match(
+        r"^(?:the\s+)?payee\s+has\s+never\s+been\s+paid(?:\s+by\s+(?:this|the)\s+customer)?\s+before$",
         low,
     ) or re.match(r"^(?:the\s+)?payee\s+is\s+new$", low):
         return {"fact": "counterparty.is_new", "op": "eq", "value": True}
+
+    if (
+        "outside the customer's usual home" in low
+        or "outside the customer's home" in low
+    ):
+        return {"fact": "txn.geo_is_home", "op": "eq", "value": False}
+
+    if not re.search(r"\b(?:is\s+equal\s+to|equals|is\s+not\s+equal\s+to)\b", low) and (
+        "took place in the customer's home" in low
+        or "took place in the customer's usual" in low
+        or re.search(
+            r"^(?:the\s+event\s+)?(?:is|was)\s+(?:taking\s+place\s+)?in\s+the\s+customer's\s+(?:usual\s+)?home\s+city$",
+            low,
+        )
+    ):
+        return {"fact": "txn.geo_is_home", "op": "eq", "value": True}
 
     if (
         re.match(r"^(?:the\s+)?payee\s+is\s+(?:a\s+)?confirmed\s+fraudster$", low)
@@ -987,7 +1013,8 @@ def _split_top_level_bool(text: str, word: str) -> list[str]:
 
 def _parse_condition(text: str) -> dict[str, Any]:
     """Recursively parse an English condition expression into an AST dict."""
-    s = _strip_outer_parens(text.strip(" ,."))
+    s = _strip_outer_parens(text.strip(" ,.;"))
+    s = re.sub(r"^\(\d+\)\s*", "", s).strip()
     low = _mask_quotes_and_parens(s).lower()
 
     # Empty groups
@@ -998,7 +1025,7 @@ def _parse_condition(text: str) -> dict[str, Any]:
 
     # Spoken group headers
     m_all_hdr = re.match(
-        r"^(?:all\s+of\s+(?:these|the\s+following)|(?:two|three|four|five|\d+)\s+things(?:\s+come\s+together)?)\s*:\s*",
+        r"^(?:all\s+of\s+(?:these|the\s+following)(?:\s+(?:are|is)\s+true)?|(?:two|three|four|five|\d+)\s+things(?:\s+(?:come|happen)\s+together)?)\s*:\s*",
         low,
     )
     if m_all_hdr:
@@ -1006,7 +1033,7 @@ def _parse_condition(text: str) -> dict[str, Any]:
         return {"all": [_parse_condition(it) for it in items]}
 
     m_any_hdr = re.match(
-        r"^(?:any\s+(?:one\s+)?of\s+(?:these|the\s+following))\s*:\s*",
+        r"^(?:any\s+(?:one\s+)?of\s+(?:these|the\s+following)(?:\s+(?:is|are)\s+true)?)\s*:\s*",
         low,
     )
     if m_any_hdr:

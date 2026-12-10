@@ -386,6 +386,70 @@ GOLDEN_CASES: list[tuple[str, dict, dict, bool]] = [
         {"decision": "DECLINE", "reason": "MULE_ACTIVITY", "freeze": False},
         False,
     ),
+    # 35. Outcome-first with "whenever three things happen together", SIM replaced, outside usual home city
+    (
+        "Decline it as an account takeover and freeze the account whenever three things happen together: the customer's SIM card was replaced no more than 30 minutes ago, the event is taking place outside the customer's usual home city, and the amount is at least 15000 Taka. Once that matches, don't check any further rules.",
+        {
+            "all": [
+                {"fact": "f.mins_since_sim_swap", "op": "lte", "value": 30},
+                {"fact": "txn.geo_is_home", "op": "eq", "value": False},
+                {"fact": "event.amount", "op": "gte", "value": 15000},
+            ]
+        },
+        {"decision": "DECLINE", "reason": "ACCOUNT_TAKEOVER", "freeze": True},
+        True,
+    ),
+    # 36. Outcome-first with "when both ... and any one of these is true: (1) ...; (2) ..."
+    (
+        'Hold it for the analysts as mule activity, and don\'t check any further rules, when both the amount is more than 1000 Taka and any one of these is true: (1) both the customer is aged 60 or more and it is not the case that the transfer rail is one of these: "NPSB", "BEFTN"; (2) both the payee has never been paid by this customer before and either the customer\'s account age in days is less than 30 or it is not the case that the event took place in the customer\'s home city.',
+        {
+            "all": [
+                {"fact": "event.amount", "op": "gt", "value": 1000},
+                {
+                    "any": [
+                        {
+                            "all": [
+                                {"fact": "event.customer.age_band", "op": "eq", "value": "60+"},
+                                {"not": {"fact": "event.rail", "op": "in", "value": ["NPSB", "BEFTN"]}},
+                            ]
+                        },
+                        {
+                            "all": [
+                                {"fact": "counterparty.is_new", "op": "eq", "value": True},
+                                {
+                                    "any": [
+                                        {"fact": "event.customer.account_age_days", "op": "lt", "value": 30},
+                                        {"not": {"fact": "txn.geo_is_home", "op": "eq", "value": True}},
+                                    ]
+                                },
+                            ]
+                        },
+                    ]
+                },
+            ]
+        },
+        {"decision": "HOLD", "reason": "MULE_ACTIVITY", "freeze": False},
+        True,
+    ),
+    # 37. Outcome-first with "whenever" and average monthly outgoing
+    (
+        "Hold it for the analysts as mule activity, and keep checking the rest, whenever the amount is at least 3100 Taka and the customer's average monthly outgoing is no more than 50000 Taka.",
+        {
+            "all": [
+                {"fact": "event.amount", "op": "gte", "value": 3100},
+                {"fact": "event.customer.avg_monthly_out", "op": "lte", "value": 50000},
+            ]
+        },
+        {"decision": "HOLD", "reason": "MULE_ACTIVITY", "freeze": False},
+        False,
+    ),
+    # 38. Outcome-last starting with "Whenever"
+    (
+        "Whenever the amount is 3200 Taka or less, approve it with no fraud reason, and don't check any further rules.",
+        {"fact": "event.amount", "op": "lte", "value": 3200},
+        {"decision": "APPROVE", "reason": "NONE", "freeze": False},
+        True,
+    ),
 ]
 
 

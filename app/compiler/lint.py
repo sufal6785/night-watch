@@ -210,8 +210,9 @@ def lint_compiled_rule(text: str, rule: CompiledRule) -> list[str]:
                 elif isinstance(elem, str):
                     ast_strings.append(elem)
 
-    # Check window numbers in f.* actually appear in text
-    text_ints_all = [int(x) for x in re.findall(r"(?<![A-Za-z0-9_])(-?\d+)(?![A-Za-z0-9_+])", no_quotes)]
+    # Check window numbers in f.* actually appear in text (ignore numbered list markers like (1), (2))
+    no_markers = re.sub(r"\(\d+\)", " ", no_quotes)
+    text_ints_all = [int(x) for x in re.findall(r"(?<![A-Za-z0-9_])(-?\d+)(?![A-Za-z0-9_+])", no_markers)]
     text_int_set = set(text_ints_all)
     # Also include digits from e.g. 60+
     text_plus_nums = {int(x) for x in re.findall(r"(\d+)\+", no_quotes)}

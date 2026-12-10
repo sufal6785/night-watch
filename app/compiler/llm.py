@@ -236,10 +236,10 @@ class RuleCompiler:
         self,
         providers: list[LLMProvider] | None = None,
         http_client: httpx.AsyncClient | None = None,
-        per_call_timeout_s: float = 3.0,
+        per_call_timeout_s: float = 4.5,
         total_budget_s: float = 5.5,
         prefer_deterministic: bool = True,
-        circuit_cooldown_s: float = 30.0,
+        circuit_cooldown_s: float = 10.0,
     ) -> None:
         self._providers_override = providers
         self._http_client = http_client
@@ -249,6 +249,7 @@ class RuleCompiler:
         self._prefer_deterministic = prefer_deterministic
         self._circuit_cooldown_s = circuit_cooldown_s
         self._provider_open_until: dict[tuple[str, str], float] = {}
+        self._provider_failures: dict[tuple[str, str], int] = {}
         self._cache: dict[str, tuple[dict[str, Any], dict[str, Any], bool]] = {}
         self._inflight: dict[
             str, asyncio.Future[tuple[dict[str, Any], dict[str, Any], bool]]
@@ -260,6 +261,7 @@ class RuleCompiler:
         self._cache.clear()
         self._inflight.clear()
         self._provider_open_until.clear()
+        self._provider_failures.clear()
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._http_client is not None:
@@ -357,9 +359,12 @@ class RuleCompiler:
                         attempt + 1,
                         exc,
                     )
-                    self._provider_open_until[pkey] = (
-                        time.monotonic() + self._circuit_cooldown_s
-                    )
+                    fails = self._provider_failures.get(pkey, 0) + 1
+                    self._provider_failures[pkey] = fails
+                    if fails >= 2:
+                        self._provider_open_until[pkey] = (
+                            time.monotonic() + self._circuit_cooldown_s
+                        )
                     break  # Try next provider on transport/API failure
 
                 when = raw_ast.get("when")
@@ -386,6 +391,7 @@ class RuleCompiler:
 
                 if not lint_errors:
                     self._provider_open_until.pop(pkey, None)
+                    self._provider_failures.pop(pkey, None)
                     return when, then, stop
 
                 logger.info(
