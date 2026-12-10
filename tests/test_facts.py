@@ -150,6 +150,9 @@ def test_builtin_facts_transfer_and_non_transfer() -> None:
     assert compute_builtin_fact("account.balance", card_ev, ledger, history) == 25000
     assert compute_builtin_fact("txn.hour", card_ev, ledger, history) == 1
     assert compute_builtin_fact("txn.geo_is_home", card_ev, ledger, history) is None
+    # Extra ignored 'geo' on CARD_TXN must still yield None for txn.geo_is_home
+    card_ev_extra = {**card_ev, "geo": "Dhaka"}
+    assert compute_builtin_fact("txn.geo_is_home", card_ev_extra, ledger, history) is None
     assert (
         compute_builtin_fact("counterparty.confirmed_fraud", card_ev, ledger, history)
         is None
