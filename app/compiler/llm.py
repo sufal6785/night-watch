@@ -31,6 +31,7 @@ class LLMProvider:
     base_url: str
     model: str
     api_key: str
+    reasoning_effort: str | None = None
 
 
 # Night 0 exact examples included in the LLM system prompt.
@@ -113,7 +114,7 @@ _RULE_JSON_SCHEMA: dict[str, Any] = {
         "type": "object",
         "required": ["when", "then", "stop"],
         "properties": {
-            "when": {"type": "object"},
+            "when": {"type": "object", "additionalProperties": True},
             "then": {
                 "type": "object",
                 "required": ["decision", "reason", "freeze"],
@@ -160,6 +161,7 @@ def build_system_prompt() -> str:
         "- 'is not equal to'/'is something other than' -> neq; 'it is not the case that ...' -> not; 'is missing or null' -> is_missing.",
         "- 'is one of'/'is none of' -> in/not_in; 'contains any of these, ignoring case:' -> contains_any.",
         "- Explicit types: 'the number 1' -> 1; 'the string \"7000\"' -> \"7000\"; booleans true/false; null.",
+        "- Enum mappings: 'elderly' -> event.customer.segment='ELDERLY'; 'aged 60 or more' -> event.customer.age_band='60+'; 'sent by RTGS' -> event.rail='RTGS'; 'online'/'POS' -> event.entry_mode.",
         "- Outcomes: approve/hold/decline; freeze=true iff 'freeze the account' (only on DECLINE); stop=true iff 'don't check any further rules', false iff 'keep checking the rest'.",
         "- Unknown facts not in the table must use 'unknown.<snake_case>'.",
         "",
@@ -202,7 +204,15 @@ def load_llm_chain_from_env() -> list[LLMProvider]:
             if not api_key and item.get("api_key_env"):
                 api_key = os.environ.get(str(item["api_key_env"]), "")
             if base_url and model and api_key:
-                providers.append(LLMProvider(base_url=base_url, model=model, api_key=api_key))
+                effort = item.get("reasoning_effort")
+                providers.append(
+                    LLMProvider(
+                        base_url=base_url,
+                        model=model,
+                        api_key=api_key,
+                        reasoning_effort=str(effort) if effort else None,
+                    )
+                )
         return providers
 
     # Semicolon-delimited fallback: base_url|model|api_key_or_env;...
@@ -256,7 +266,7 @@ class RuleCompiler:
         messages: list[dict[str, str]],
         timeout_s: float,
     ) -> dict[str, Any]:
-        payload = {
+        payload: dict[str, Any] = {
             "model": provider.model,
             "temperature": 0,
             "messages": messages,
@@ -265,6 +275,8 @@ class RuleCompiler:
                 "json_schema": _RULE_JSON_SCHEMA,
             },
         }
+        if provider.reasoning_effort is not None:
+            payload["reasoning_effort"] = provider.reasoning_effort
         headers = {
             "Authorization": f"Bearer {provider.api_key}",
             "Content-Type": "application/json",
