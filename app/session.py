@@ -1,12 +1,13 @@
-"""Per-session state management for Night Watch."""
+"""Per-session state management and deterministic sequencer for Night Watch."""
 
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Awaitable, Callable
 
-from app.validation import MONEY_TYPES, ValidationError, validate_session_and_accounts
+from app.validation import MONEY_TYPES, validate_session_and_accounts
 
 PLAIN_ACK: dict[str, Any] = {
     "decision": "ACK",
@@ -16,9 +17,27 @@ PLAIN_ACK: dict[str, Any] = {
 }
 
 
+def event_fingerprint(event: dict[str, Any]) -> str:
+    """Canonical JSON fingerprint excluding received_at."""
+    cleaned = {k: v for k, v in event.items() if k != "received_at"}
+    return json.dumps(
+        cleaned, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
+
+
+@dataclass
+class PendingEntry:
+    """Buffered out-of-order event waiting for next_seq."""
+
+    fingerprint: str
+    event: dict[str, Any]
+    future: asyncio.Future[tuple[int, dict[str, Any]]]
+    precompile_task: asyncio.Task[Any] | None = None
+
+
 @dataclass
 class SessionState:
-    """Isolated state for a single simulated night."""
+    """Isolated state and sequencer for a single simulated night."""
 
     session_id: str
     config: dict[str, Any]
@@ -27,22 +46,50 @@ class SessionState:
     history: list[dict[str, Any]] = field(default_factory=list)
     ended: bool = False
 
+    # Sequencer state
+    next_seq: int = 1
+    responses: dict[int, tuple[str, int, dict[str, Any]]] = field(default_factory=dict)
+    skipped: set[int] = field(default_factory=set)
+    pending: dict[int, PendingEntry] = field(default_factory=dict)
+    processing: dict[
+        int, tuple[str, asyncio.Future[tuple[int, dict[str, Any]]]]
+    ] = field(default_factory=dict)
+    gap_timer: asyncio.Task[None] | None = None
+    gap_seq: int | None = None
+
+
+EventProcessor = Callable[[SessionState, dict[str, Any], Any], tuple[int, dict[str, Any]]]
+PrecompileStarter = Callable[[dict[str, Any]], asyncio.Task[Any] | None]
+
 
 class SessionManager:
     """Registry of isolated night sessions."""
 
     def __init__(self) -> None:
         self._sessions: dict[str, SessionState] = {}
+        self._precompile_starter: PrecompileStarter | None = None
+
+    def set_precompile_starter(self, starter: PrecompileStarter | None) -> None:
+        """Register optional precompilation hook for SESSION_START/RULES_UPDATE."""
+        self._precompile_starter = starter
 
     def clear(self) -> None:
-        """Reset all sessions (intended for tests)."""
+        """Cancel timers and reset all sessions (intended for tests)."""
+        for session in self._sessions.values():
+            if session.gap_timer is not None and not session.gap_timer.done():
+                session.gap_timer.cancel()
+            for entry in session.pending.values():
+                if not entry.future.done():
+                    entry.future.cancel()
+                if entry.precompile_task is not None and not entry.precompile_task.done():
+                    entry.precompile_task.cancel()
         self._sessions.clear()
 
     def get(self, session_id: str) -> SessionState | None:
         """Return existing session or None."""
         return self._sessions.get(session_id)
 
-    def get_or_create_for_event(self, event: dict[str, Any]) -> SessionState:
+    def _get_or_create_for_event(self, event: dict[str, Any]) -> SessionState:
         """Validate session existence/accounts and return the SessionState."""
         session_id = event["session_id"]
         session = self._sessions.get(session_id)
@@ -50,7 +97,6 @@ class SessionManager:
         validate_session_and_accounts(event, known_accounts)
 
         if session is None:
-            # Must be SESSION_START because validate_session_and_accounts passed
             cfg = event["config"]
             accounts = {acc["account_id"] for acc in cfg["accounts"]}
             session = SessionState(
@@ -62,13 +108,159 @@ class SessionManager:
         return session
 
     async def handle_event(self, event: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        """Handle a validated event within its session lock."""
-        session = self.get_or_create_for_event(event)
+        """Route a validated event through its session's sequencer."""
+        session = self._get_or_create_for_event(event)
+        seq: int = event["seq"]
+        fp = event_fingerprint(event)
+        loop = asyncio.get_running_loop()
+
+        wait_future: asyncio.Future[tuple[int, dict[str, Any]]] | None = None
+        precompile_task: asyncio.Task[Any] | None = None
+
         async with session.lock:
-            return self._process_in_order(session, event)
+            if seq in session.responses:
+                stored_fp, status, body = session.responses[seq]
+                if stored_fp == fp:
+                    return status, body
+                return 409, {"error": "PAYLOAD_MISMATCH"}
+
+            if seq in session.skipped:
+                return 409, {"error": "STALE_SEQ"}
+
+            if seq in session.processing:
+                proc_fp, proc_fut = session.processing[seq]
+                if proc_fp != fp:
+                    return 409, {"error": "PAYLOAD_MISMATCH"}
+                wait_future = proc_fut
+
+            elif seq in session.pending:
+                pend = session.pending[seq]
+                if pend.fingerprint != fp:
+                    return 409, {"error": "PAYLOAD_MISMATCH"}
+                wait_future = pend.future
+
+            elif seq > session.next_seq:
+                fut: asyncio.Future[tuple[int, dict[str, Any]]] = loop.create_future()
+                if self._precompile_starter is not None and event["type"] in (
+                    "SESSION_START",
+                    "RULES_UPDATE",
+                ):
+                    precompile_task = self._precompile_starter(event)
+                session.pending[seq] = PendingEntry(
+                    fingerprint=fp,
+                    event=event,
+                    future=fut,
+                    precompile_task=precompile_task,
+                )
+                self._ensure_gap_timer_locked(session)
+                wait_future = fut
+
+            else:
+                # seq == session.next_seq
+                self._cancel_gap_timer_locked(session)
+                proc_fut = loop.create_future()
+                session.processing[seq] = (fp, proc_fut)
+                if self._precompile_starter is not None and event["type"] in (
+                    "SESSION_START",
+                    "RULES_UPDATE",
+                ):
+                    precompile_task = self._precompile_starter(event)
+
+        if wait_future is not None:
+            return await asyncio.shield(wait_future)
+
+        # Process seq == session.next_seq (with precompile awaited outside lock if any)
+        compiled_payload = None
+        if precompile_task is not None:
+            compiled_payload = await precompile_task
+
+        async with session.lock:
+            status, body = self._process_in_order(session, event, compiled_payload)
+            session.responses[seq] = (fp, status, body)
+            session.next_seq += 1
+            _, own_fut = session.processing.pop(seq)
+            if not own_fut.done():
+                own_fut.set_result((status, body))
+            await self._drain_locked(session)
+            return status, body
+
+    def _cancel_gap_timer_locked(self, session: SessionState) -> None:
+        if session.gap_timer is not None and not session.gap_timer.done():
+            session.gap_timer.cancel()
+        session.gap_timer = None
+        session.gap_seq = None
+
+    def _ensure_gap_timer_locked(self, session: SessionState) -> None:
+        if not session.pending:
+            return
+        if session.next_seq in session.processing or session.next_seq in session.pending:
+            return
+        if session.gap_timer is not None and session.gap_seq == session.next_seq:
+            return
+        self._cancel_gap_timer_locked(session)
+        expected_seq = session.next_seq
+        timeout_s = session.config["gap_timeout_ms"] / 1000.0
+        session.gap_seq = expected_seq
+        session.gap_timer = asyncio.create_task(
+            self._gap_timer_fired(session, expected_seq, timeout_s)
+        )
+
+    async def _gap_timer_fired(
+        self, session: SessionState, expected_seq: int, timeout_s: float
+    ) -> None:
+        try:
+            await asyncio.sleep(timeout_s)
+        except asyncio.CancelledError:
+            return
+
+        async with session.lock:
+            if session.gap_seq != expected_seq or session.next_seq != expected_seq:
+                return
+            if (
+                expected_seq in session.processing
+                or expected_seq in session.pending
+                or expected_seq in session.responses
+            ):
+                return
+            session.gap_timer = None
+            session.gap_seq = None
+            session.skipped.add(expected_seq)
+            session.next_seq += 1
+            await self._drain_locked(session)
+
+    async def _drain_locked(self, session: SessionState) -> None:
+        """Drain contiguous buffered events starting at session.next_seq."""
+        while session.next_seq in session.pending:
+            cur_seq = session.next_seq
+            entry = session.pending.pop(cur_seq)
+            compiled_payload = None
+            if entry.precompile_task is not None:
+                if entry.precompile_task.done():
+                    compiled_payload = entry.precompile_task.result()
+                else:
+                    session.processing[cur_seq] = (entry.fingerprint, entry.future)
+                    session.lock.release()
+                    try:
+                        compiled_payload = await entry.precompile_task
+                    finally:
+                        await session.lock.acquire()
+                    session.processing.pop(cur_seq, None)
+
+            status, body = self._process_in_order(
+                session, entry.event, compiled_payload
+            )
+            session.responses[cur_seq] = (entry.fingerprint, status, body)
+            session.next_seq += 1
+            if not entry.future.done():
+                entry.future.set_result((status, body))
+
+        self._ensure_gap_timer_locked(session)
 
     def _process_in_order(
-        self, session: SessionState, event: dict[str, Any]
+        self,
+        session: SessionState,
+        event: dict[str, Any],
+        _compiled_payload: Any = None,
     ) -> tuple[int, dict[str, Any]]:
         """Process a single event in sequence and append to history."""
         ev_type = event["type"]
@@ -78,7 +270,6 @@ class SessionManager:
             return 200, dict(PLAIN_ACK)
         if ev_type not in MONEY_TYPES:
             return 200, dict(PLAIN_ACK)
-        # Money events will be handled by the ledger pipeline in Commit 5+.
         return 200, dict(PLAIN_ACK)
 
 
